@@ -87,8 +87,8 @@ def scan_once():
         send_telegram("[업비트 30분봉 60선 정배열 초입 포착]\n" + "\n".join(hits))
 
 
-if __name__ == "__main__":
-markets = get_krw_markets()
+if__name__ == "__main__":
+    markets = get_krw_markets()
     new_hits = []
 
     for market in markets:
@@ -105,5 +105,4 @@ markets = get_krw_markets()
         send_telegram("[업비트 30분봉 60선 정배열 초입 포착]\n" + "\n".join(new_hits))
 
     print(f"스캔 완료 (포착: {len(new_hits)}개)")
-         
           

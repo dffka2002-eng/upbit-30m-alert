@@ -3,10 +3,11 @@ import time
 import requests
 import pandas as pd
 
-TELEGRAM_TOKEN= os.environ["TELEGRAM_TOKEN"]
+TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
+MIN_TRADE_PRICE_24H = 10_000_000_000  # 24시간 거래대금 100억 원 이상
 
 
 def send_telegram(msg: str):
@@ -20,90 +21,113 @@ def wma(series: pd.Series, period: int) -> pd.Series:
     return series.rolling(period).apply(lambda x: (x * weights).sum(), raw=True)
 
 
-def get_krw_markets():
-    res = requests.get("https://api.upbit.com/v1/market/all", headers=HEADERS, timeout=10)
-    res.raise_for_status()
-    return [m["market"] for m in res.json() if m["market"].startswith("KRW-")]
+def get_high_volume_krw_markets() -> dict:
+    markets_res = requests.get("https://api.upbit.com/v1/market/all", headers=HEADERS, timeout=10)
+    markets_res.raise_for_status()
+    krw_markets = [
+        item["market"]
+        for item in markets_res.json()
+        if item["market"].startswith("KRW-")
+    ]
+
+    filtered = {}
+    for i in range(0, len(krw_markets), 100):
+        chunk = ",".join(krw_markets[i:i + 100])
+        ticker_res = requests.get(
+            "https://api.upbit.com/v1/ticker",
+            params={"markets": chunk},
+            headers=HEADERS,
+            timeout=10,
+        )
+        ticker_res.raise_for_status()
+        for t in ticker_res.json():
+            acc_24h = float(t.get("acc_trade_price_24h", 0))
+            if acc_24h >= MIN_TRADE_PRICE_24H:
+                filtered[t["market"]] = acc_24h
+        time.sleep(0.12)
+    return filtered
 
 
 def get_candles_30m(market: str, count: int = 120) -> pd.DataFrame:
     url = "https://api.upbit.com/v1/candles/minutes/30"
-    res = requests.get(url, params={"market": market, "count": count}, headers=HEADERS, timeout=10)
+    res = requests.get(
+        url,
+        params={"market": market, "count": count},
+        headers=HEADERS,
+        timeout=10,
+    )
     res.raise_for_status()
-    df = pd.DataFrame(res.json())
+    data = res.json()
+    df = pd.DataFrame(data)
     df = df.iloc[::-1].reset_index(drop=True)
-    df = df.rename(columns={
-        "trade_price": "close",
-        "high_price": "high",
-        "low_price": "low",
-        "candle_acc_trade_volume": "volume"
-    })
-    return df[["close", "high", "low", "volume"]]
-
-
-def check_signal(df: pd.DataFrame) -> bool:
-    if len(df) < 80:
-        return False
-
-    df["wma10"] = wma(df["close"], 10)
+    df["close"] = df["trade_price"].astype(float)
+    df["value"] = df["candle_acc_trade_price"].astype(float)
     df["wma60"] = wma(df["close"], 60)
-    df["vol_ma20"] = df["volume"].rolling(20).mean()
+    return df
 
-    # 완성된 직전 봉(-2) 기준으로 판정 (진행 중인 현재 봉 -1의 흔들림 완화)
-    prev = df.iloc[-3]
-    curr = df.iloc[-2]
 
-    # 1. 기간 조정 조건: 직전 8봉(4시간) 고점-저점 변동폭이 8% 이내 (급등 직후 추격 방지)
-    consolidation = df.iloc[-10:-2]
-    range_pct = (consolidation["high"].max() - consolidation["low"].min()) / consolidation["low"].min()
-    is_consolidated = range_pct <= 0.08
+def check_signal(df: pd.DataFrame):
+    if len(df) < 65:
+        return None
 
-    # 2. 60일선(30분봉 60이평) 우상향 전환
-    slope_up = curr["wma60"] > prev["wma60"]
+    prev_candle = df.iloc[-3]  # 2봉 전 마감 봉
+    last_candle = df.iloc[-2]  # 직전 마감 봉
 
-    # 3. 10선이 60선 상향 돌파 (정배열 초입) & 종가 60선 위 안착
-    cross_up = (prev["wma10"] <= prev["wma60"]) and (curr["wma10"] > curr["wma60"])
-    above_60 = curr["close"] > curr["wma60"]
+    if pd.isna(prev_candle["wma60"]) or pd.isna(last_candle["wma60"]):
+        return None
 
-    # 4. 거래량 급증 필터 (20봉 평균 대비 2배 이상)
-    vol_spike = curr["volume"] >= curr["vol_ma20"] * 2.0
+    # 1) 30분봉 60가중이평선 돌파 및 상승 전환 초입
+    crossed_up = (
+        prev_candle["close"] <= prev_candle["wma60"]
+        and last_candle["close"] > last_candle["wma60"]
+        and last_candle["wma60"] > prev_candle["wma60"]
+    )
+    if not crossed_up:
+        return None
 
-    return bool(is_consolidated and slope_up and cross_up and above_60 and vol_spike)
+    # 2) 직전 봉 대비 거래대금 2배 이상 급증
+    if prev_candle["value"] <= 0:
+        return None
+    vol_ratio = last_candle["value"] / prev_candle["value"]
+    if vol_ratio < 2.0:
+        return None
+
+    return {
+        "close": last_candle["close"],
+        "vol_ratio": vol_ratio,
+    }
 
 
 def scan_once():
-    markets = get_krw_markets()
+    high_vol_markets = get_high_volume_krw_markets()
     hits = []
-    for market in markets:
+
+    for market, acc_24h in high_vol_markets.items():
         try:
             df = get_candles_30m(market, count=120)
-            if check_signal(df):
-                price = df.iloc[-2]["close"]
-                hits.append(f"• {market} | 30분봉 60가중선 정배열 초입 (기준가: {price})")
-            time.sleep(0.12)  # 업비트 초당 요청 제한 준수
-        except Exception:
-            continue
-
-    if hits:
-        send_telegram("[업비트 30분봉 60선 정배열 초입 포착]\n" + "\n".join(hits))
-
-
-if __name__ == "__main__":
-    markets = get_krw_markets()
-    new_hits = []
-
-    for market in markets:
-        try:
-            df = get_candles_30m(market, count=120)
-            if check_signal(df):
-                price = df.iloc[-2]["close"]
-                new_hits.append(f"• {market} | 30분봉 60가중선 정배열 초입 (기준가: {price})")
+            signal = check_signal(df)
+            if signal:
+                acc_100m = acc_24h / 100_000_000  # 억 원 단위 변환
+                hits.append(
+                    f"• {market} | 현재가 {signal['close']:,.0f}원 | "
+                    f"24h거래대금 {acc_100m:,.0f}억 | 직전봉 대비 {signal['vol_ratio']:.1f}배"
+                )
             time.sleep(0.12)
         except Exception:
             continue
 
-    if new_hits:
-        send_telegram("[업비트 30분봉 60선 정배열 초입 포착]\n" + "\n".join(new_hits))
+    if hits:
+        header = "[업비트 30분봉 60가중선 돌파 + 수급포착]\n"
+        send_telegram(header + "\n".join(hits))
+    print(f"스캔 완료 (대상 {len(high_vol_markets)}종목 / 포착 {len(hits)}종목)")
 
-    print(f"스캔 완료 (포착: {len(new_hits)}개)")
-          
+
+if name == "main":
+    scan_once()
+
+
+
+
+    
+       
+   

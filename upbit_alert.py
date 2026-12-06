@@ -87,7 +87,7 @@ def scan_once():
         send_telegram("[업비트 30분봉 60선 정배열 초입 포착]\n" + "\n".join(hits))
 
 
-if__name__ == "__main__":
+if __name__ == "__main__":
     markets = get_krw_markets()
     new_hits = []
 

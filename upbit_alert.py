@@ -122,7 +122,7 @@ def scan_once():
     print(f"스캔 완료 (대상 {len(high_vol_markets)}종목 / 포착 {len(hits)}종목)")
 
 
-if name == "main":
+if __name__ == "__main__":
     scan_once()
 
 
